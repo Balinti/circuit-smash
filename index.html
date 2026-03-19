@@ -1,0 +1,1104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<title>Volt Ring – Survive the Spinning Gap</title>
+<meta name="description" content="One tap. A spinning ring. A bouncing ball. How long can you keep the ball inside? Free hyper-casual game, no download required.">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta property="og:title" content="Volt Ring">
+<meta property="og:description" content="Reverse the ring's spin before the gap swallows the ball. Free to play in your browser.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://balinti.github.io/circuit-smash/">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Volt Ring – Can you beat my score?">
+<meta name="twitter:description" content="One tap game. Spinning ring. 130+ is basically impossible.">
+<meta name="theme-color" content="#0a0a1a">
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #0a0a1a;
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    touch-action: none;
+  }
+  #container {
+    position: relative;
+    width: min(420px, 100vw);
+    height: min(750px, 100vh);
+    max-width: 420px;
+    max-height: 750px;
+  }
+  canvas {
+    position: absolute; top: 0; left: 0;
+    width: 100%; height: 100%;
+    display: block;
+    cursor: pointer;
+  }
+  #ad-zone {
+    position: absolute;
+    bottom: 0; left: 0; right: 0;
+    height: 60px;
+    display: flex; align-items: center; justify-content: center;
+    pointer-events: none;
+    z-index: 10;
+  }
+</style>
+</head>
+<body>
+<div id="container">
+  <canvas id="c"></canvas>
+  <div id="ad-zone"></div>
+</div>
+<script>
+(() => {
+'use strict';
+
+// ─── Canvas Setup ───────────────────────────────────────────────────────────
+const container = document.getElementById('container');
+const canvas    = document.getElementById('c');
+const ctx       = canvas.getContext('2d');
+let W, H, DPR;
+
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  const rect = container.getBoundingClientRect();
+  W = rect.width;
+  H = rect.height;
+  canvas.width  = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+window.addEventListener('resize', () => { resize(); });
+
+// ─── Constants ───────────────────────────────────────────────────────────────
+const CX = () => W / 2;
+const CY = () => H / 2;
+const RING_R = () => Math.min(W, H) * 0.32;
+const RING_THICK = 8;
+const BALL_R = 7;
+const TAU = Math.PI * 2;
+const DEG = Math.PI / 180;
+
+// ─── State ────────────────────────────────────────────────────────────────────
+let state = 'start';           // 'start' | 'playing' | 'gameover'
+let score = 0;
+let pb = parseInt(localStorage.getItem('voltring_pb') || '0');
+let nearMissCount = 0;
+let nearMissStreak = 0;
+let lastNearMissTime = 0;
+let scoreTimer = 0;           // accumulates time for +1 score
+let displayScore = 0;         // for count-up on game over
+
+// Ring
+let ringAngle = 0;
+let ringSpeed = 0;
+let spinDir = 1;
+let gaps = [];                 // [{start, size}] in radians relative to ring
+
+// Ball
+let bx, by, bvx, bvy;
+let trail = [];               // [{x,y,age}]
+
+// Particles
+let particles = [];
+
+// Floating texts
+let floaters = [];
+
+// Visual
+let shakeTimer = 0;
+let shakeIntensity = 3;
+let slowTimer = 0;
+let slowFactor = 1;
+let flashTimer = 0;
+let deathFlash = false;
+let deathFade = 0;
+let bgPulse = 0;
+let ringHue = 200;           // blue start
+
+// Score count-up
+let countUpVal = 0;
+let countUpTarget = 0;
+let countUpDone = false;
+let newBest = false;
+
+// Ring Fracture warning
+let fractureWarning = 0;
+let fractureShown = false;  // for score 35 threshold
+let threeGapShown = false;  // for score 90 threshold
+
+// Challenge param
+const urlParams = new URLSearchParams(location.search);
+const challengeScore = parseInt(urlParams.get('challenge') || '0');
+
+// Auto-reverse (chaos mode 130+)
+let autoReverseTimer = 0;
+
+// Gap blink (score 90–130)
+let blinkGapIdx = -1;
+let blinkWarningTimer = 0;
+let blinkClosedTimer = 0;
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+function lerp(a, b, t) { return a + (b - a) * t; }
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function randRange(a, b) { return a + Math.random() * (b - a); }
+function randInt(a, b) { return Math.floor(randRange(a, b + 1)); }
+
+function angNorm(a) {
+  a = a % TAU;
+  if (a < 0) a += TAU;
+  return a;
+}
+
+// Is angle `a` inside gap {start, size} accounting for wrap?
+function inGap(a, gap, extra = 0) {
+  const s = angNorm(gap.start);
+  const sz = gap.size + extra * 2;
+  const diff = angNorm(a - s + sz / 2) - sz / 2;
+  return Math.abs(diff) < sz / 2;
+}
+
+// Effective absolute gap start
+function gapAbsStart(gap) { return angNorm(ringAngle + gap.start); }
+
+// ─── Difficulty ───────────────────────────────────────────────────────────────
+function getDifficulty() {
+  if (score < 15)  return 0;
+  if (score < 35)  return 1;
+  if (score < 60)  return 2;
+  if (score < 90)  return 3;
+  if (score < 130) return 4;
+  return 5;
+}
+
+function targetGapSize() {
+  if (score < 15)  return 120 * DEG;
+  if (score < 35)  return lerp(120, 80, (score - 15) / 20) * DEG;
+  if (score < 60)  return lerp(80, 70, (score - 35) / 25) * DEG;
+  if (score < 90)  return lerp(70, 65, (score - 60) / 30) * DEG;
+  if (score < 130) return lerp(65, 60, (score - 90) / 40) * DEG;
+  return 55 * DEG;
+}
+
+function targetRingSpeed() {
+  const base = 0.012 + score * 0.0003;
+  const diff = getDifficulty();
+  if (diff === 3) {
+    // pulse fast-slow-fast using time
+    const t = performance.now() / 1000;
+    return base * (0.7 + 0.6 * Math.abs(Math.sin(t * 0.8)));
+  }
+  return Math.min(base, 0.065);
+}
+
+function targetBallSpeed() {
+  return Math.min(1.8 + score * 0.025, 5.5);
+}
+
+// ─── Init / Reset ────────────────────────────────────────────────────────────
+function initGame() {
+  score = 0;
+  nearMissCount = 0;
+  nearMissStreak = 0;
+  scoreTimer = 0;
+  displayScore = 0;
+  ringAngle = 0;
+  spinDir = 1;
+  fractureShown = false;
+  threeGapShown = false;
+  blinkGapIdx = -1;
+  blinkWarningTimer = 0;
+  blinkClosedTimer = 0;
+  autoReverseTimer = 0;
+  floaters = [];
+  particles = [];
+  trail = [];
+  shakeTimer = 0;
+  slowTimer = 0;
+  slowFactor = 1;
+  flashTimer = 0;
+  deathFlash = false;
+  deathFade = 0;
+  bgPulse = 0;
+  ringHue = 200;
+  fractureWarning = 0;
+  newBest = false;
+
+  gaps = [{ start: 0, size: 120 * DEG }];
+  ringSpeed = 0.012;
+
+  const R = RING_R();
+  const ang = randRange(0, TAU);
+  bx = CX() + Math.cos(ang) * R * 0.4;
+  by = CY() + Math.sin(ang) * R * 0.4;
+  const spd = 1.8;
+  const dir = randRange(0, TAU);
+  bvx = Math.cos(dir) * spd;
+  bvy = Math.sin(dir) * spd;
+}
+
+// ─── Particles ────────────────────────────────────────────────────────────────
+function spawnFlipParticles() {
+  const cx = CX(), cy = CY(), R = RING_R();
+  for (let i = 0; i < 8; i++) {
+    const a = (TAU / 8) * i;
+    particles.push({
+      type: 'flip', x: cx + Math.cos(a) * R, y: cy + Math.sin(a) * R,
+      vx: Math.cos(a) * randRange(1.5, 3),
+      vy: Math.sin(a) * randRange(1.5, 3),
+      life: 1, decay: 0.04,
+      hue: ringHue, size: randRange(3, 6)
+    });
+  }
+}
+
+function spawnSparkParticles(x, y) {
+  for (let i = 0; i < 6; i++) {
+    const a = randRange(0, TAU);
+    particles.push({
+      type: 'spark', x, y,
+      vx: Math.cos(a) * randRange(1, 4),
+      vy: Math.sin(a) * randRange(1, 4),
+      life: 1, decay: 0.07,
+      hue: ringHue, size: randRange(2, 4)
+    });
+  }
+}
+
+function spawnNearMissParticles(x, y) {
+  for (let i = 0; i < 5; i++) {
+    const a = randRange(0, TAU);
+    particles.push({
+      type: 'nm', x, y,
+      vx: Math.cos(a) * randRange(0.5, 2),
+      vy: Math.sin(a) * randRange(0.5, 2),
+      life: 1, decay: 0.03,
+      hue: 60, size: randRange(3, 7)
+    });
+  }
+}
+
+function addFloater(text, x, y, color = '#fff', size = 18) {
+  floaters.push({ text, x, y: y, vy: -1.2, life: 1, decay: 0.025, color, size });
+}
+
+// ─── Input ───────────────────────────────────────────────────────────────────
+function handleTap() {
+  if (state === 'start') {
+    state = 'playing';
+    initGame();
+    return;
+  }
+  if (state === 'gameover') return;
+  if (state === 'playing') {
+    spinDir *= -1;
+    spawnFlipParticles();
+  }
+}
+
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  // Don't trigger retry from canvas tap on gameover (handled by button)
+  if (state !== 'gameover') handleTap();
+});
+
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') {
+    e.preventDefault();
+    if (state === 'gameover') return;
+    handleTap();
+  }
+});
+
+// ─── Game Logic ───────────────────────────────────────────────────────────────
+let lastHitSegments = [];  // [{angle, timer}]
+
+function updateGame(dt) {
+  const diff = getDifficulty();
+
+  // ── Ring angle update ──
+  ringSpeed = lerp(ringSpeed, targetRingSpeed(), 0.02);
+  ringAngle = angNorm(ringAngle + ringSpeed * spinDir * (slowFactor < 1 ? slowFactor : 1));
+
+  // ── Chaos mode auto-reverse ──
+  if (diff === 5) {
+    autoReverseTimer -= dt;
+    if (autoReverseTimer <= 0) {
+      spinDir *= -1;
+      spawnFlipParticles();
+      autoReverseTimer = randRange(1500, 3500);
+    }
+  }
+
+  // ── Gap size update ──
+  const tgs = targetGapSize();
+  gaps.forEach(g => { g.size = lerp(g.size, tgs, 0.01); });
+
+  // ── Gap drift at diff 3 ──
+  if (diff >= 3) {
+    gaps.forEach((g, i) => {
+      g.start = angNorm(g.start + 0.0005 * (i % 2 === 0 ? 1 : -1));
+    });
+  }
+
+  // ── Ring fracture warning / new gap at score 35 ──
+  if (score >= 35 && !fractureShown && gaps.length < 2) {
+    fractureWarning = 1.0;
+    fractureShown = true;
+    setTimeout(() => {
+      if (state === 'playing' && gaps.length < 2) {
+        gaps.push({ start: angNorm(gaps[0].start + Math.PI), size: tgs });
+      }
+    }, 1000);
+  }
+
+  // ── 3 gaps at score 90 ──
+  if (score >= 90 && !threeGapShown && gaps.length < 3) {
+    threeGapShown = true;
+    setTimeout(() => {
+      if (state === 'playing' && gaps.length < 3) {
+        gaps.push({ start: angNorm(gaps[0].start + Math.PI * (2 / 3)), size: tgs });
+        addFloater('3 GAPS!', CX(), CY() - 80, '#ff4455', 22);
+      }
+    }, 600);
+  }
+
+  // ── Gap blink mechanic (score 90–130) ──
+  if (diff === 4 && gaps.length > 0) {
+    if (blinkGapIdx === -1 && blinkWarningTimer <= 0 && blinkClosedTimer <= 0) {
+      if (Math.random() < 0.002) {
+        blinkGapIdx = randInt(0, gaps.length - 1);
+        blinkWarningTimer = 500;
+      }
+    }
+    if (blinkWarningTimer > 0) {
+      blinkWarningTimer -= dt;
+      if (blinkWarningTimer <= 0) {
+        blinkClosedTimer = 600;
+      }
+    }
+    if (blinkClosedTimer > 0) {
+      blinkClosedTimer -= dt;
+      if (blinkClosedTimer <= 0) {
+        blinkGapIdx = -1;
+      }
+    }
+  }
+
+  // ── Ball movement ──
+  const bspd = targetBallSpeed();
+  const curSpd = Math.hypot(bvx, bvy);
+  if (curSpd > 0.001) {
+    const scale = lerp(curSpd, bspd, 0.015) / curSpd;
+    bvx *= scale;
+    bvy *= scale;
+  } else {
+    bvx = bspd;
+    bvy = 0;
+  }
+
+  const sf = slowFactor;
+  bx += bvx * sf;
+  by += bvy * sf;
+
+  // Trail
+  trail.unshift({ x: bx, y: by, age: 0 });
+  if (trail.length > 10) trail.pop();
+  trail.forEach(t => t.age++);
+
+  // ── Ring collision ──
+  const cx = CX(), cy = CY(), R = RING_R();
+  const dx = bx - cx, dy = by - cy;
+  const dist = Math.hypot(dx, dy);
+  const ballAngle = angNorm(Math.atan2(dy, dx));
+
+  // Check if ball is near/outside ring
+  if (dist > R - BALL_R - 2) {
+    // Find which relative angle this corresponds to
+    const relAngle = angNorm(ballAngle - ringAngle);
+
+    // Check if in any gap
+    let inAnyGap = false;
+    for (let i = 0; i < gaps.length; i++) {
+      const g = gaps[i];
+      if (i === blinkGapIdx && blinkClosedTimer > 0) continue; // gap is closed
+      if (inGap(relAngle, g)) {
+        inAnyGap = true;
+        break;
+      }
+    }
+
+    if (inAnyGap) {
+      // Ball escapes
+      if (dist > R + BALL_R * 2) {
+        triggerDeath();
+        return;
+      }
+    } else {
+      // Bounce off ring
+      if (dist > R - BALL_R) {
+        // Push ball back inside
+        const nx = dx / dist, ny = dy / dist;
+        const overlap = dist - (R - BALL_R);
+        bx -= nx * overlap;
+        by -= ny * overlap;
+
+        // Reflect velocity
+        const dot = bvx * nx + bvy * ny;
+        bvx -= 2 * dot * nx;
+        bvy -= 2 * dot * ny;
+
+        // Spawn sparks at collision point
+        const hitX = cx + nx * R, hitY = cy + ny * R;
+        spawnSparkParticles(hitX, hitY);
+
+        // Log hit segment for glow
+        lastHitSegments.push({ angle: ballAngle, timer: 200 });
+      }
+    }
+  }
+
+  // ── Near-miss detection ──
+  const relAngle = angNorm(ballAngle - ringAngle);
+  const NEAR_MISS_DIST = 15;
+  const nearRing = Math.abs(dist - R) < NEAR_MISS_DIST + BALL_R;
+
+  if (nearRing) {
+    for (const g of gaps) {
+      const gAbs = gapAbsStart(g);
+      const halfSize = g.size / 2;
+      const gMid = angNorm(gAbs + halfSize);
+      // Angular dist from ball to gap edge
+      let dToStart = Math.abs(angNorm(ballAngle - gAbs));
+      let dToEnd   = Math.abs(angNorm(ballAngle - angNorm(gAbs + g.size)));
+      if (dToStart > Math.PI) dToStart = TAU - dToStart;
+      if (dToEnd > Math.PI)   dToEnd = TAU - dToEnd;
+      const minAngDist = Math.min(dToStart, dToEnd);
+      const arcDist = minAngDist * R;
+
+      if (arcDist < NEAR_MISS_DIST && inGap(relAngle, g, NEAR_MISS_DIST / R)) {
+        const now = performance.now();
+        if (now - lastNearMissTime > 500) {
+          lastNearMissTime = now;
+          nearMissCount++;
+          nearMissStreak++;
+          score += 2;
+          spawnNearMissParticles(bx, by);
+          shakeTimer = 80;
+          slowTimer = 300;
+          const mult = nearMissStreak >= 3 ? '×3' : nearMissStreak >= 2 ? '×2' : '';
+          const txt = mult ? `+NEAR MISS ${mult}` : '+NEAR MISS!';
+          addFloater(txt, CX(), CY() - 40, '#ffdd44', nearMissStreak >= 2 ? 20 : 16);
+        }
+      }
+    }
+  } else {
+    if (performance.now() - lastNearMissTime > 1500) nearMissStreak = 0;
+  }
+
+  // ── Score timer ──
+  scoreTimer += dt;
+  if (scoreTimer >= 1000) {
+    scoreTimer -= 1000;
+    score++;
+    // Hue shift every 20 pts
+    if (score % 20 === 0) {
+      ringHue = [200, 280, 40, 0][Math.floor(score / 20) % 4];
+    }
+  }
+
+  // ── Fracture warning decay ──
+  if (fractureWarning > 0) fractureWarning -= dt / 1000;
+
+  // ── Slow motion ──
+  if (slowTimer > 0) {
+    slowTimer -= dt;
+    slowFactor = lerp(0.4, 1, 1 - slowTimer / 300);
+    if (slowTimer <= 0) slowFactor = 1;
+  }
+
+  // ── Screen shake decay ──
+  if (shakeTimer > 0) shakeTimer -= dt;
+
+  // ── Flash decay ──
+  if (flashTimer > 0) flashTimer -= dt;
+
+  // ── Particles update ──
+  particles = particles.filter(p => {
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.05;
+    p.life -= p.decay;
+    return p.life > 0;
+  });
+
+  // ── Hit segments decay ──
+  lastHitSegments = lastHitSegments.filter(h => {
+    h.timer -= dt;
+    return h.timer > 0;
+  });
+
+  // ── Floaters update ──
+  floaters = floaters.filter(f => {
+    f.y += f.vy;
+    f.life -= f.decay;
+    return f.life > 0;
+  });
+
+  // ── BG pulse ──
+  bgPulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.002 * (1 + score * 0.01));
+}
+
+function triggerDeath() {
+  if (state !== 'playing') return;
+  state = 'gameover';
+  deathFlash = true;
+  flashTimer = 20;
+  deathFade = 0;
+  countUpVal = 0;
+  countUpTarget = score;
+  countUpDone = false;
+  newBest = score > pb;
+  if (newBest) {
+    pb = score;
+    localStorage.setItem('voltring_pb', pb);
+  }
+}
+
+// ─── Drawing ─────────────────────────────────────────────────────────────────
+function drawBg() {
+  const cx = CX(), cy = CY();
+  const pulse = bgPulse;
+  const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(W, H));
+  grad.addColorStop(0,   `hsla(${ringHue}, 40%, ${8 + pulse * 3}%, 1)`);
+  grad.addColorStop(0.5, `hsla(${ringHue - 20}, 30%, 5%, 1)`);
+  grad.addColorStop(1,   '#0a0a1a');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Concentric ring echoes
+  const R = RING_R();
+  for (let i = 1; i <= 3; i++) {
+    const r = R + i * 20 + (performance.now() * 0.03 % 60);
+    const alpha = Math.max(0, 0.06 - i * 0.015);
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, TAU);
+    ctx.strokeStyle = `hsla(${ringHue}, 80%, 60%, ${alpha})`;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
+
+function drawRing() {
+  const cx = CX(), cy = CY(), R = RING_R();
+
+  // Compute which angles are open (gaps)
+  // We draw the ring as solid arcs between gaps
+
+  // Build gap ranges in absolute angles
+  const gapRanges = [];
+  for (let i = 0; i < gaps.length; i++) {
+    const g = gaps[i];
+    if (i === blinkGapIdx && blinkClosedTimer > 0) continue;
+    const absStart = angNorm(ringAngle + g.start);
+    gapRanges.push({ start: absStart, size: g.size });
+  }
+
+  // Sort by start angle
+  gapRanges.sort((a, b) => a.start - b.start);
+
+  // Draw segments between gaps
+  if (gapRanges.length === 0) {
+    // No gaps (shouldn't happen)
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, TAU);
+    ctx.strokeStyle = `hsl(${ringHue}, 80%, 60%)`;
+    ctx.lineWidth = RING_THICK;
+    ctx.stroke();
+    return;
+  }
+
+  // Build segment list
+  const segs = [];
+  let prev = gapRanges[gapRanges.length - 1].start + gapRanges[gapRanges.length - 1].size;
+  for (const g of gapRanges) {
+    segs.push({ from: prev, to: g.start });
+    prev = g.start + g.size;
+  }
+
+  for (const seg of segs) {
+    const from = seg.from, to = seg.to;
+    let len = angNorm(to - from);
+    if (len < 0.01) continue;
+
+    // Check if any hit segment overlaps
+    let glow = 0;
+    for (const h of lastHitSegments) {
+      const ha = h.angle;
+      let d = angNorm(ha - from);
+      if (d < len) glow = Math.max(glow, h.timer / 200);
+    }
+
+    const lw = RING_THICK;
+    // Outer glow
+    if (glow > 0) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, R, from, from + len);
+      ctx.strokeStyle = `hsla(0,0%,100%,${glow * 0.4})`;
+      ctx.lineWidth = lw + 6;
+      ctx.stroke();
+    }
+
+    // Main ring
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, from, from + len);
+    const hue = lerp(ringHue, ringHue + 30, glow);
+    ctx.strokeStyle = `hsl(${hue}, 90%, ${55 + glow * 30}%)`;
+    ctx.lineWidth = lw;
+    ctx.stroke();
+  }
+
+  // Gap edge warning pulses
+  const now = performance.now();
+  const bAngle = angNorm(Math.atan2(by - cy, bx - cx));
+  for (const g of gaps) {
+    if (gaps.indexOf(g) === blinkGapIdx && blinkClosedTimer > 0) {
+      // Draw closed gap with red pulse
+      const absStart = angNorm(ringAngle + g.start);
+      const pulse = 0.5 + 0.5 * Math.sin(now * 0.01);
+      ctx.beginPath();
+      ctx.arc(cx, cy, R, absStart, absStart + g.size);
+      ctx.strokeStyle = `hsla(0, 100%, 60%, ${pulse * 0.8})`;
+      ctx.lineWidth = RING_THICK;
+      ctx.stroke();
+      continue;
+    }
+
+    const absStart = angNorm(ringAngle + g.start);
+    const absEnd   = angNorm(absStart + g.size);
+
+    // Check ball heading toward gap
+    const distToStart = (() => {
+      let d = Math.abs(angNorm(bAngle - absStart));
+      return d > Math.PI ? TAU - d : d;
+    })();
+    const distToEnd = (() => {
+      let d = Math.abs(angNorm(bAngle - absEnd));
+      return d > Math.PI ? TAU - d : d;
+    })();
+    const warningDist = 0.3;
+    const warn = Math.min(distToStart, distToEnd) < warningDist;
+
+    // Blink warning before gap closes
+    let blinkWarn = false;
+    if (gaps.indexOf(g) === blinkGapIdx && blinkWarningTimer > 0) {
+      blinkWarn = (Math.floor(now / 80) % 2 === 0);
+    }
+
+    if (warn || blinkWarn) {
+      const pulse = 0.5 + 0.5 * Math.sin(now * 0.015);
+      const radius = R;
+      const edgeLen = 0.15;
+      // Draw red arcs at gap edges
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, absStart - edgeLen, absStart + edgeLen);
+      ctx.strokeStyle = `hsla(0, 100%, 65%, ${0.5 + pulse * 0.5})`;
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, absEnd - edgeLen, absEnd + edgeLen);
+      ctx.strokeStyle = `hsla(0, 100%, 65%, ${0.5 + pulse * 0.5})`;
+      ctx.lineWidth = 4;
+      ctx.stroke();
+    }
+  }
+
+  // Fracture warning animation
+  if (fractureWarning > 0) {
+    const alpha = Math.min(1, fractureWarning) * Math.abs(Math.sin(now * 0.015));
+    ctx.font = `bold ${20}px 'Segoe UI', sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = `hsla(30, 100%, 65%, ${alpha})`;
+    ctx.fillText('⚡ RING FRACTURE ⚡', cx, cy + R + 35);
+    // Crack lines on ring
+    for (let i = 0; i < 3; i++) {
+      const cAngle = ringAngle + gaps[0].start + Math.PI + (i - 1) * 0.15;
+      const cx1 = cx + Math.cos(cAngle) * (R - 10);
+      const cy1 = cy + Math.sin(cAngle) * (R - 10);
+      const cx2 = cx + Math.cos(cAngle) * (R + 10);
+      const cy2 = cy + Math.sin(cAngle) * (R + 10);
+      ctx.beginPath();
+      ctx.moveTo(cx1, cy1);
+      ctx.lineTo(cx2, cy2);
+      ctx.strokeStyle = `hsla(30, 100%, 70%, ${alpha})`;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+}
+
+function ballHue() {
+  if (score < 15)  return 200;
+  if (score < 35)  return 180;
+  if (score < 60)  return 150;
+  if (score < 90)  return 280;
+  if (score < 130) return 40;
+  return 0;
+}
+
+function drawBall() {
+  if (state !== 'playing') return;
+  const cx = CX(), cy = CY(), R = RING_R();
+  const hue = ballHue();
+
+  // Trail
+  for (let i = trail.length - 1; i >= 0; i--) {
+    const t = trail[i];
+    const alpha = (1 - i / trail.length) * 0.35;
+    const radius = BALL_R * (1 - i / trail.length * 0.5);
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, radius, 0, TAU);
+    ctx.fillStyle = `hsla(${hue}, 90%, 65%, ${alpha})`;
+    ctx.fill();
+  }
+
+  // Glow near gaps
+  const dist = Math.hypot(bx - cx, by - cy);
+  const proximity = clamp((dist - (R - 40)) / 40, 0, 1);
+  if (proximity > 0) {
+    ctx.beginPath();
+    ctx.arc(bx, by, BALL_R * 2.5, 0, TAU);
+    const g = ctx.createRadialGradient(bx, by, 0, bx, by, BALL_R * 2.5);
+    g.addColorStop(0, `hsla(${hue}, 100%, 80%, ${proximity * 0.5})`);
+    g.addColorStop(1, `hsla(${hue}, 100%, 60%, 0)`);
+    ctx.fillStyle = g;
+    ctx.fill();
+  }
+
+  // Core
+  const cg = ctx.createRadialGradient(bx - 2, by - 2, 0, bx, by, BALL_R);
+  cg.addColorStop(0, `hsl(${hue}, 100%, 95%)`);
+  cg.addColorStop(0.5, `hsl(${hue}, 90%, 70%)`);
+  cg.addColorStop(1, `hsl(${hue}, 80%, 50%)`);
+  ctx.beginPath();
+  ctx.arc(bx, by, BALL_R, 0, TAU);
+  ctx.fillStyle = cg;
+  ctx.fill();
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = p.life;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * p.life, 0, TAU);
+    ctx.fillStyle = `hsl(${p.hue}, 90%, 70%)`;
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+  if (state !== 'playing') return;
+  const cx = CX();
+
+  // Score
+  ctx.textAlign = 'center';
+  ctx.font = `bold 38px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = `hsl(${ringHue}, 80%, 60%)`;
+  ctx.shadowBlur = 12;
+  ctx.fillText(score, cx, 54);
+  ctx.shadowBlur = 0;
+
+  // PB
+  ctx.font = `14px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.fillText(`PB: ${pb}`, cx, 72);
+
+  // Near-miss streak multiplier
+  if (nearMissStreak >= 2) {
+    const mult = nearMissStreak >= 3 ? '×3' : '×2';
+    ctx.font = `bold 22px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = '#ffdd44';
+    ctx.shadowColor = '#ffaa00';
+    ctx.shadowBlur = 10;
+    ctx.fillText(mult, cx + 60, 54);
+    ctx.shadowBlur = 0;
+  }
+}
+
+function drawFloaters() {
+  for (const f of floaters) {
+    ctx.globalAlpha = f.life;
+    ctx.textAlign = 'center';
+    ctx.font = `bold ${f.size}px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = f.color;
+    ctx.shadowColor = f.color;
+    ctx.shadowBlur = 8;
+    ctx.fillText(f.text, f.x, f.y);
+    ctx.shadowBlur = 0;
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawStartScreen() {
+  const cx = CX(), cy = CY();
+  const now = performance.now();
+
+  ctx.textAlign = 'center';
+
+  // Title glow
+  ctx.shadowColor = `hsl(${200}, 90%, 60%)`;
+  ctx.shadowBlur = 30;
+  ctx.font = `bold 52px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = '#fff';
+  ctx.fillText('VOLT RING', cx, cy - 80);
+  ctx.shadowBlur = 0;
+
+  ctx.font = `16px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.fillText('Tap to reverse ring spin.', cx, cy - 35);
+  ctx.fillText("Don't let the ball escape.", cx, cy - 12);
+
+  if (challengeScore > 0) {
+    ctx.font = `bold 18px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = '#ffdd44';
+    ctx.fillText(`Can you beat ${challengeScore}?`, cx, cy + 20);
+  }
+
+  // Pulsing tap prompt
+  const alpha = 0.5 + 0.5 * Math.sin(now * 0.003);
+  ctx.font = `bold 22px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+  ctx.fillText('Tap to Start', cx, cy + 65);
+
+  if (pb > 0) {
+    ctx.font = `14px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = 'rgba(255,255,255,0.4)';
+    ctx.fillText(`Best: ${pb}`, cx, cy + 92);
+  }
+
+  // Draw decorative ring
+  const R = RING_R();
+  const ang = now * 0.001;
+  ctx.beginPath();
+  ctx.arc(cx, cy + 10, R, ang, ang + Math.PI * 1.5);
+  ctx.strokeStyle = 'hsla(200, 80%, 60%, 0.4)';
+  ctx.lineWidth = RING_THICK;
+  ctx.stroke();
+}
+
+// Retry button bounds (for gameover screen)
+let retryBtn = { x: 0, y: 0, w: 0, h: 0 };
+let shareBtn  = { x: 0, y: 0, w: 0, h: 0 };
+
+function drawGameOver() {
+  const cx = CX(), cy = CY();
+  const now = performance.now();
+
+  // Count-up
+  if (!countUpDone) {
+    countUpVal = Math.min(countUpVal + Math.ceil(countUpTarget / 50), countUpTarget);
+    if (countUpVal >= countUpTarget) { countUpVal = countUpTarget; countUpDone = true; }
+  }
+
+  // Dim overlay
+  ctx.fillStyle = 'rgba(0,0,0,0.72)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = 'center';
+
+  // Score display
+  ctx.font = `bold 72px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = `hsl(${ringHue}, 80%, 60%)`;
+  ctx.shadowBlur = 24;
+  ctx.fillText(countUpVal, cx, cy - 110);
+  ctx.shadowBlur = 0;
+
+  // Label
+  ctx.font = `16px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.fillText('SCORE', cx, cy - 80);
+
+  // PB
+  if (newBest && countUpDone) {
+    const flash = 0.5 + 0.5 * Math.sin(now * 0.01);
+    ctx.font = `bold 20px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = `rgba(255, 220, 50, ${flash})`;
+    ctx.fillText('★ NEW BEST! ★', cx, cy - 52);
+  } else {
+    ctx.font = `16px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.fillText(`Personal Best: ${pb}`, cx, cy - 52);
+  }
+
+  // Near misses
+  ctx.font = `15px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = 'rgba(255,220,80,0.75)';
+  ctx.fillText(`${nearMissCount} near miss${nearMissCount !== 1 ? 'es' : ''}`, cx, cy - 26);
+
+  // RETRY button
+  const btnW = 180, btnH = 52;
+  const btnX = cx - btnW / 2, btnY = cy + 10;
+  retryBtn = { x: btnX, y: btnY, w: btnW, h: btnH };
+
+  const rg = ctx.createLinearGradient(btnX, btnY, btnX, btnY + btnH);
+  rg.addColorStop(0, `hsl(${ringHue}, 90%, 55%)`);
+  rg.addColorStop(1, `hsl(${ringHue + 20}, 80%, 40%)`);
+  ctx.beginPath();
+  roundRect(ctx, btnX, btnY, btnW, btnH, 14);
+  ctx.fillStyle = rg;
+  ctx.fill();
+  ctx.font = `bold 22px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = '#fff';
+  ctx.fillText('RETRY', cx, btnY + 34);
+
+  // Share button (shown if score > pb before this run OR score >= 50)
+  const showShare = score >= 50 || newBest;
+  if (showShare) {
+    const sW = 150, sH = 38;
+    const sX = cx - sW / 2, sY = btnY + btnH + 14;
+    shareBtn = { x: sX, y: sY, w: sW, h: sH };
+
+    ctx.beginPath();
+    roundRect(ctx, sX, sY, sW, sH, 10);
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.font = `15px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.fillText('Share Score', cx, sY + 25);
+  } else {
+    shareBtn = { x: 0, y: 0, w: 0, h: 0 };
+  }
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function handleGameOverTap(ex, ey) {
+  if (state !== 'gameover') return;
+  // Retry
+  if (ex >= retryBtn.x && ex <= retryBtn.x + retryBtn.w &&
+      ey >= retryBtn.y && ey <= retryBtn.y + retryBtn.h) {
+    state = 'playing';
+    initGame();
+    return;
+  }
+  // Share
+  if (shareBtn.w > 0 &&
+      ex >= shareBtn.x && ex <= shareBtn.x + shareBtn.w &&
+      ey >= shareBtn.y && ey <= shareBtn.y + shareBtn.h) {
+    doShare();
+    return;
+  }
+}
+
+canvas.addEventListener('pointerdown', e => {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  const ex = (e.clientX - rect.left) * scaleX;
+  const ey = (e.clientY - rect.top)  * scaleY;
+  if (state === 'gameover') handleGameOverTap(ex, ey);
+});
+
+document.addEventListener('keydown', e => {
+  if ((e.code === 'Space' || e.code === 'Enter') && state === 'gameover') {
+    e.preventDefault();
+    state = 'playing';
+    initGame();
+  }
+});
+
+function doShare() {
+  const text = `I survived to ${score} in Volt Ring – one tap, a spinning ring, and a very bouncy ball. Can you beat it? https://balinti.github.io/circuit-smash/?challenge=${score}`;
+  if (navigator.share) {
+    navigator.share({ title: 'Volt Ring', text }).catch(() => {});
+  } else {
+    const url = `https://twitter.com/intent/tweet?text=${encodeURIComponent(text)}`;
+    window.open(url, '_blank');
+  }
+}
+
+// ─── Flash / Death fade overlay ──────────────────────────────────────────────
+function drawOverlay() {
+  if (flashTimer > 0 && deathFlash) {
+    const alpha = flashTimer / 20;
+    ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+    ctx.fillRect(0, 0, W, H);
+    return;
+  }
+  if (state === 'gameover' && !deathFlash) {
+    deathFade = Math.min(deathFade + 0.04, 0.72);
+  }
+}
+
+// ─── Main Loop ────────────────────────────────────────────────────────────────
+let lastTime = 0;
+function loop(ts) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(ts - lastTime, 50);
+  lastTime = ts;
+
+  // Screen shake offset
+  let sx = 0, sy = 0;
+  if (shakeTimer > 0) {
+    sx = (Math.random() - 0.5) * shakeIntensity * 2;
+    sy = (Math.random() - 0.5) * shakeIntensity * 2;
+  }
+
+  ctx.save();
+  if (sx || sy) ctx.translate(sx, sy);
+
+  if (state === 'playing') updateGame(dt);
+
+  drawBg();
+
+  if (state === 'start') {
+    drawStartScreen();
+  } else if (state === 'playing') {
+    drawRing();
+    drawBall();
+    drawParticles();
+    drawFloaters();
+    drawHUD();
+    drawOverlay();
+  } else if (state === 'gameover') {
+    drawRing();
+    drawParticles();
+    drawFloaters();
+    drawGameOver();
+    drawOverlay();
+    if (flashTimer > 0) {
+      flashTimer -= dt;
+      if (flashTimer <= 0) deathFlash = false;
+    }
+  }
+
+  ctx.restore();
+}
+
+requestAnimationFrame(t => { lastTime = t; requestAnimationFrame(loop); });
+
+})();
+</script>
+</body>
+</html>
